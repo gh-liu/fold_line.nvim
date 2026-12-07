@@ -41,7 +41,7 @@ for _, testfile in ipairs(testfiles) do
 	local name = vim.fn.fnamemodify(testfile, ":t:r")
 	local fold_cmd_file = testfile:match("(.*).txt") .. ".vim"
 
-	T["__" .. name] = function(buf_id, lines)
+	T["__" .. name] = function()
 		child.cmd("e " .. testfile)
 		child.cmd("source " .. fold_cmd_file)
 		expect.reference_screenshot(child.get_screenshot())
@@ -57,7 +57,6 @@ T["__profile_visible_fold_sampling"] = function()
 	local profile = child.lua_get("vim.g.fold_line_profile_last")
 
 	eq(profile.indent_bad_growth_count, 0)
-	eq(profile.use_level_spaced, false)
 	eq(profile.out_of_bounds_foldinfo_requests, 0)
 end
 
@@ -189,7 +188,7 @@ T["__current_fold_uses_higher_configured_priority"] = function()
 		end
 
 		local ok, err = xpcall(function()
-			api.nvim_buf_set_lines(0, 0, -1, false, vim.fn.map(vim.fn.range(1, 8), '"line " .. v:val'))
+			api.nvim_buf_set_lines(0, 0, -1, false, vim.fn.map(vim.fn.range(1, 8), '"    line " .. v:val'))
 			vim.wo.foldmethod = "manual"
 			vim.cmd("3,6fold")
 			vim.cmd("1,8fold")
@@ -255,21 +254,18 @@ T["__same_start_folds_share_available_indent_without_covering_text"] = function(
 			one_cell_is_safe = one_cell_is_safe and mark.win_col == 0
 			has_current = has_current or mark.hl == "FoldLineCurrent"
 		end
-		local zero_indent_shares_boundary = #zero_cells > 0
-		for _, mark in ipairs(zero_cells) do
-			zero_indent_shares_boundary = zero_indent_shares_boundary and mark.win_col == -1
-		end
+		local zero_indent_skips_covering_text = #zero_cells == 0
 		return {
 			one_cell_is_safe = one_cell_is_safe,
 			has_current = has_current,
-			zero_indent_shares_boundary = zero_indent_shares_boundary,
+			zero_indent_skips_covering_text = zero_indent_skips_covering_text,
 		}
 	end)()]])
 
 	eq(result, {
 		one_cell_is_safe = true,
 		has_current = true,
-		zero_indent_shares_boundary = true,
+		zero_indent_skips_covering_text = true,
 	})
 end
 
@@ -307,7 +303,7 @@ T["__current_highlight_follows_cursor_between_sibling_folds"] = function()
 		end
 
 		local ok, first, second = xpcall(function()
-			api.nvim_buf_set_lines(0, 0, -1, false, vim.fn.map(vim.fn.range(1, 7), '"line " .. v:val'))
+			api.nvim_buf_set_lines(0, 0, -1, false, vim.fn.map(vim.fn.range(1, 7), '"  line " .. v:val'))
 			vim.wo.foldmethod = "manual"
 			vim.cmd("1,3fold")
 			vim.cmd("5,7fold")
@@ -350,7 +346,7 @@ T["__current_highlight_is_isolated_per_window"] = function()
 		end
 
 		local ok, windows = xpcall(function()
-			api.nvim_buf_set_lines(0, 0, -1, false, vim.fn.map(vim.fn.range(1, 7), '"line " .. v:val'))
+			api.nvim_buf_set_lines(0, 0, -1, false, vim.fn.map(vim.fn.range(1, 7), '"  line " .. v:val'))
 			vim.wo.foldmethod = "manual"
 			vim.cmd("1,3fold")
 			vim.cmd("5,7fold")
@@ -596,6 +592,515 @@ T["__generated_fold_forests_preserve_render_invariants"] = function()
 	end)()]])
 
 	eq(failures, {})
+end
+
+T["__ffi_returns_nil_for_invalid_window_handle"] = function()
+	local is_nil = child.lua_get([[(function()
+		local ffi = require("fold_line.ffi")
+		return ffi.find_window_by_handle(-1) == nil
+	end)()]])
+
+	eq(is_nil, true)
+end
+
+T["__preserves_window_highlight_namespace"] = function()
+	local preserved = child.lua_get([[(function()
+		local api = vim.api
+		local custom_ns = api.nvim_create_namespace("FoldLineCustomWinHl")
+		local winid = api.nvim_get_current_win()
+		api.nvim_win_set_hl_ns(winid, custom_ns)
+		api.nvim_buf_set_lines(0, 0, -1, false, vim.fn.map(vim.fn.range(1, 6), '"  line " .. v:val'))
+		vim.wo.foldmethod = "manual"
+		vim.cmd("1,6fold")
+		vim.cmd("normal! zR")
+		vim.cmd("redraw!")
+		return api.nvim_get_hl_ns({ winid = winid }) == custom_ns
+	end)()]])
+
+	eq(preserved, true)
+end
+
+T["__colorscheme_restores_default_highlights"] = function()
+	local links = child.lua_get([[(function()
+		vim.cmd("highlight clear")
+		vim.cmd("doautocmd ColorScheme")
+		return {
+			vim.api.nvim_get_hl(0, { name = "FoldLine", link = true }).link,
+			vim.api.nvim_get_hl(0, { name = "FoldLineCurrent", link = true }).link,
+		}
+	end)()]])
+
+	eq(links, { "Folded", "CursorLineFold" })
+end
+
+T["__closed_fold_skips_hidden_rows_when_scrolled_or_capped"] = function()
+	local result = child.lua_get([[(function()
+		local api = vim.api
+		vim.g.fold_line_profile = true
+		vim.wo.wrap = false
+		local lines = {}
+		for i = 1, 2000 do
+			lines[i] = string.format("    line %d %s", i, string.rep("x", 40))
+		end
+		api.nvim_buf_set_lines(0, 0, -1, false, lines)
+		vim.wo.foldmethod = "manual"
+		vim.cmd("1,2000fold")
+		vim.cmd("1,2000fold")
+		vim.cmd("1,2000fold")
+		vim.cmd("normal! zM")
+
+		vim.fn.winrestview({ leftcol = 10 })
+		vim.cmd("redraw!")
+		local scrolled_calls = vim.g.fold_line_profile_last.foldinfo_calls
+
+		vim.fn.winrestview({ leftcol = 0 })
+		vim.g.fold_line_max_level = 1
+		vim.cmd("redraw!")
+		local capped_calls = vim.g.fold_line_profile_last.foldinfo_calls
+
+		return {
+			scrolled_calls = scrolled_calls,
+			capped_calls = capped_calls,
+		}
+	end)()]])
+
+	eq(result.scrolled_calls < 50, true)
+	eq(result.capped_calls < 50, true)
+end
+
+T["__line_one_closed_nested_fold_does_not_draw_inner_open_sign"] = function()
+	local signs = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local row0_signs = {}
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns and row == 0 then
+				row0_signs[#row0_signs + 1] = opts.virt_text[1][1]
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local ok, err = xpcall(function()
+			api.nvim_buf_set_lines(0, 0, -1, false, {
+				"    line 1",
+				"    line 2",
+				"    line 3",
+				"    line 4",
+				"  line 5",
+				"  line 6",
+			})
+			vim.wo.foldmethod = "manual"
+			vim.cmd("1,4fold")
+			vim.cmd("1,6fold")
+			vim.cmd("normal! zR")
+			api.nvim_win_set_cursor(0, { 1, 0 })
+			vim.cmd("normal! zc")
+			row0_signs = {}
+			vim.cmd("redraw!")
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(err)
+		end
+		return row0_signs
+	end)()]])
+
+	eq(signs, { "╒" })
+end
+
+T["__viewport_scroll_does_not_leak_cursor_highlight_to_sibling_subfold"] = function()
+	local result = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local current_rows = {}
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns and opts.virt_text[1][2] == "FoldLineCurrent" then
+				current_rows[row + 1] = true
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local ok, leaked = xpcall(function()
+			local lines = {}
+			for i = 1, 40 do
+				lines[i] = "    line " .. i
+			end
+			api.nvim_buf_set_lines(0, 0, -1, false, lines)
+			vim.wo.foldmethod = "manual"
+			vim.cmd("1,10fold")
+			vim.cmd("24,35fold")
+			vim.cmd("20,38fold")
+			vim.cmd("normal! zR")
+			api.nvim_win_set_cursor(0, { 3, 0 })
+			-- Scroll viewport past fold A's end line (10) while keeping cursor in fold A via split window.
+			vim.cmd("vsplit")
+			local win_bottom = api.nvim_get_current_win()
+			api.nvim_win_set_cursor(win_bottom, { 3, 0 })
+			vim.fn.winrestview({ topline = 22 })
+			current_rows = {}
+			vim.cmd("redraw!")
+			return current_rows[25] == true
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(leaked)
+		end
+		return leaked
+	end)()]])
+
+	eq(result, false)
+end
+
+T["__viewport_scroll_preserves_multi_level_indent_after_sibling"] = function()
+	local result = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local row_cols = {}
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				row_cols[row + 1] = row_cols[row + 1] or {}
+				row_cols[row + 1][#row_cols[row + 1] + 1] = opts.virt_text_win_col
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local function capture(topline)
+			row_cols = {}
+			vim.fn.winrestview({ topline = topline })
+			vim.cmd("redraw!")
+			local cols = row_cols[15] or {}
+			table.sort(cols)
+			return cols
+		end
+
+		local ok, top_cols, mid_cols = xpcall(function()
+			local lines = { "  outer" }
+			for i = 2, 10 do
+				lines[i] = "          sibling_deep " .. i
+			end
+			for i = 11, 25 do
+				lines[i] = "      multi_start " .. i
+			end
+			lines[26] = "  outer_end"
+			api.nvim_buf_set_lines(0, 0, -1, false, lines)
+			vim.wo.foldmethod = "manual"
+			vim.cmd("2,10fold")
+			vim.cmd("11,20fold")
+			vim.cmd("11,25fold")
+			vim.cmd("1,26fold")
+			vim.cmd("normal! zR")
+			api.nvim_win_set_cursor(0, { 15, 0 })
+			return capture(1), capture(14)
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(top_cols)
+		end
+		return {
+			non_empty = #top_cols > 0,
+			same = vim.deep_equal(top_cols, mid_cols),
+		}
+	end)()]])
+
+	eq(result, { non_empty = true, same = true })
+end
+
+T["__expr_and_syntax_foldmethods_align_to_indentation"] = function()
+	local result = child.lua_get([=[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local cols = {}
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				cols[row + 1] = opts.virt_text_win_col
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local ok, res = xpcall(function()
+			api.nvim_buf_set_lines(0, 0, -1, false, {
+				"root = {",
+				"    {",
+				"        inner = 1,",
+				"    },",
+				"}",
+			})
+			vim.cmd([[
+				function! FoldLineIndentExpr(lnum) abort
+					if a:lnum == 1 || a:lnum == 5 | return 1 | endif
+					return 2
+				endfunction
+			]])
+			vim.wo.foldmethod = "expr"
+			vim.wo.foldexpr = "FoldLineIndentExpr(v:lnum)"
+			vim.wo.foldlevel = 99
+			vim.wo.foldenable = true
+			cols = {}
+			vim.cmd("redraw!")
+			local expr_col = cols[2]
+
+			vim.cmd([[syntax region FoldLineTestBlock start="{" end="}" transparent fold]])
+			vim.wo.foldmethod = "syntax"
+			cols = {}
+			vim.cmd("redraw!")
+			local syntax_col = cols[2]
+
+			return { expr_col = expr_col, syntax_col = syntax_col }
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(res)
+		end
+		return res
+	end)()]=])
+
+	eq(result, { expr_col = 3, syntax_col = 3 })
+end
+
+T["__config_falls_back_to_fillchars"] = function()
+	child.lua([[
+		vim.opt.fillchars = { foldclose = ">", vertright = "T", foldsep = ":" }
+	]])
+
+	local built = child.lua_get([[require("fold_line.config").build()]])
+	eq(built.fold_signs.f_top_close, ">")
+	eq(built.fold_signs.f_close, "T")
+	eq(built.fold_signs.f_sep, ":")
+end
+
+T["__config_rejects_empty_signs_and_non_finite_priorities"] = function()
+	local result = child.lua_get([[(function()
+		local config = require("fold_line.config")
+		vim.g.fold_line_char_open_start = ""
+		vim.g.fold_line_char_priority = -5
+		local neg = config.build()
+
+		vim.g.fold_line_char_priority = math.huge
+		local inf = config.build()
+
+		vim.g.fold_line_char_priority = 0 / 0
+		local nan = config.build()
+
+		vim.g.fold_line_char_priority = 0
+		local zero = config.build()
+
+		return {
+			empty_fallback = neg.fold_signs.f_open,
+			neg_priority = neg.priority,
+			inf_priority = inf.priority,
+			nan_priority = nan.priority,
+			zero_priority = zero.priority,
+		}
+	end)()]])
+
+	eq(result, {
+		empty_fallback = "┌",
+		neg_priority = 100,
+		inf_priority = 100,
+		nan_priority = 100,
+		zero_priority = 0,
+	})
+end
+
+T["__custom_signs_are_rendered_in_extmarks"] = function()
+	restart_plugin([[
+		vim.g.fold_line_char_open_start = "╭"
+		vim.g.fold_line_char_open_sep = "┃"
+		vim.g.fold_line_char_open_end = "╰"
+	]])
+
+	local signs = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local rendered = {}
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				rendered[row + 1] = opts.virt_text[1][1]
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local ok, err = xpcall(function()
+			api.nvim_buf_set_lines(0, 0, -1, false, { "  a", "  b", "  c" })
+			vim.wo.foldmethod = "manual"
+			vim.cmd("1,3fold")
+			vim.cmd("normal! zR")
+			rendered = {}
+			vim.cmd("redraw!")
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(err)
+		end
+		return rendered
+	end)()]])
+
+	eq(signs, { "╭", "┃", "╰" })
+end
+
+T["__disable_toggle_clears_and_restores_extmarks"] = function()
+	local counts = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local count = 0
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				count = count + 1
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local function redraw_count()
+			count = 0
+			vim.cmd("redraw!")
+			return count
+		end
+
+		local ok, res = xpcall(function()
+			api.nvim_buf_set_lines(0, 0, -1, false, { "  a", "  b", "  c" })
+			vim.wo.foldmethod = "manual"
+			vim.cmd("1,3fold")
+			vim.cmd("normal! zR")
+			local enabled_before = redraw_count()
+			vim.b.fold_line_disable = true
+			local disabled = redraw_count()
+			vim.b.fold_line_disable = false
+			local enabled_after = redraw_count()
+			return {
+				enabled_before = enabled_before,
+				disabled = disabled,
+				enabled_after = enabled_after,
+			}
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(res)
+		end
+		return res
+	end)()]])
+
+	eq(counts.enabled_before > 0, true)
+	eq(counts.disabled, 0)
+	eq(counts.enabled_after, counts.enabled_before)
+end
+
+T["__empty_buffer_renders_no_extmarks_without_error"] = function()
+	local result = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local extmark_count = 0
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				extmark_count = extmark_count + 1
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local ok, err = xpcall(function()
+			vim.g.fold_line_profile = true
+			vim.cmd("enew!")
+			vim.cmd("redraw!")
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(err)
+		end
+		return {
+			extmark_count = extmark_count,
+			line_count = api.nvim_buf_line_count(0),
+		}
+	end)()]])
+
+	eq(result, { extmark_count = 0, line_count = 1 })
+end
+
+T["__invalid_and_negative_max_level_treated_as_unlimited"] = function()
+	local result = child.lua_get([[(function()
+		local api = vim.api
+		vim.g.fold_line_profile = true
+		api.nvim_buf_set_lines(0, 0, -1, false, { "  a", "    b", "      c", "      d", "    e", "  f" })
+		vim.wo.foldmethod = "manual"
+		vim.cmd("3,4fold")
+		vim.cmd("2,5fold")
+		vim.cmd("1,6fold")
+		vim.cmd("normal! zR")
+
+		vim.g.fold_line_max_level = -2
+		vim.cmd("redraw!")
+		local neg_calls = vim.g.fold_line_profile_last.extmark_calls
+		local neg_max = vim.g.fold_line_profile_last.max_level
+
+		vim.g.fold_line_max_level = "invalid"
+		vim.cmd("redraw!")
+		local invalid_calls = vim.g.fold_line_profile_last.extmark_calls
+		local invalid_max = vim.g.fold_line_profile_last.max_level
+
+		vim.g.fold_line_max_level = nil
+		vim.cmd("redraw!")
+		local unlimited_calls = vim.g.fold_line_profile_last.extmark_calls
+
+		return {
+			neg_matches = neg_calls == unlimited_calls and neg_max == nil,
+			invalid_matches = invalid_calls == unlimited_calls and invalid_max == nil,
+		}
+	end)()]])
+
+	eq(result, { neg_matches = true, invalid_matches = true })
+end
+
+T["__open_lines_never_cover_non_blank_text"] = function()
+	local result = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local rows = {}
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				rows[row + 1] = rows[row + 1] or {}
+				rows[row + 1][#rows[row + 1] + 1] = opts.virt_text_win_col
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local ok, err = xpcall(function()
+			api.nvim_buf_set_lines(0, 0, -1, false, {
+				"    start",       -- line 1: indent 4, bar at col 3 (safe)
+				"flush left note", -- line 2: indent 0, bar at col 3 would cover text (skip)
+				"",                -- line 3: empty line, bar at col 3 (safe)
+				"  short",         -- line 4: indent 2 < 4, bar at col 3 would cover text (skip)
+				"    finish",      -- line 5: indent 4, bar at col 3 (safe)
+			})
+			vim.wo.foldmethod = "manual"
+			vim.cmd("1,5fold")
+			vim.cmd("normal! zR")
+			rows = {}
+			vim.cmd("redraw!")
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(err)
+		end
+		return {
+			line1 = rows[1],
+			line2 = rows[2],
+			line3 = rows[3],
+			line4 = rows[4],
+			line5 = rows[5],
+		}
+	end)()]])
+
+	eq(result, {
+		line1 = { 3 },
+		line3 = { 3 },
+		line5 = { 3 },
+	})
 end
 
 return T

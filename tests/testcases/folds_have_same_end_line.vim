@@ -7,18 +7,24 @@ setlocal fml=1
 setlocal fdn=20
 setlocal fen
 silent! normal! zE
-1,6fold
-1,7fold
-1,8fold
-1,9fold
+5,10fold
+4,10fold
+3,10fold
+2,10fold
 1,10fold
 let &fdl = &fdl
 1
 normal! zo
-1
+2
 normal! zo
-1
+3
 normal! zo
-1
+4
 normal! zo
+let s:l = 5 - ((4 * winheight(0) + 23) / 47)
+if s:l < 1 | let s:l = 1 | endif
+keepjumps exe s:l
+normal! zt
+keepjumps 5
+normal! 0
 " vim: set ft=vim :

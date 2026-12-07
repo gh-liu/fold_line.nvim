@@ -8,10 +8,12 @@ local function valid_sign(value, fallback)
 end
 
 local function normalize_sign_widths(signs)
+	local widths = {}
 	local max_width = 0
-	for _, sign in pairs(signs) do
+	for key, sign in pairs(signs) do
 		if sign ~= "" then
 			local width = vim.fn.strdisplaywidth(sign)
+			widths[key] = width
 			if width > max_width then
 				max_width = width
 			end
@@ -22,12 +24,9 @@ local function normalize_sign_widths(signs)
 		return signs, 0
 	end
 
-	for key, sign in pairs(signs) do
-		if sign ~= "" then
-			local width = vim.fn.strdisplaywidth(sign)
-			if width < max_width then
-				signs[key] = sign .. string.rep(" ", max_width - width)
-			end
+	for key, width in pairs(widths) do
+		if width < max_width then
+			signs[key] = signs[key] .. string.rep(" ", max_width - width)
 		end
 	end
 

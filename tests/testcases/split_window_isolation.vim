@@ -1,4 +1,3 @@
-let g:fold_line_bar_pos_strategy = 'hybrid'
 set laststatus=0 noruler noshowcmd
 setlocal fdm=manual
 setlocal fdl=99
@@ -15,9 +14,7 @@ normal! zo
 3
 normal! zo
 vsplit
-let w:fold_line_bar_pos_strategy = 'level'
 7
 wincmd h
-let w:fold_line_bar_pos_strategy = 'indent'
 3
 " vim: set ft=vim :

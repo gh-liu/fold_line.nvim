@@ -1,7 +1,7 @@
 local M = {}
 
 local api = vim.api
-local empty_fold_info = {
+local default_empty_fold_info = {
 	start = 0,
 	level = 0,
 	llevel = 0,
@@ -16,7 +16,6 @@ local empty_fold_info = {
 ---@field extmark_calls integer
 ---@field ancestor_hops integer
 ---@field out_of_bounds_foldinfo_requests integer
----@field indent_clamp_count integer
 ---@field indent_bad_growth_count integer
 ---@field indent_sample_count integer
 
@@ -27,6 +26,7 @@ local empty_fold_info = {
 ---@field border_shift integer
 ---@field sign_width integer
 ---@field extmark_config table<string, any>
+---@field empty_fold_info FoldInfo
 ---@field get_fold_info fun(wp:any, line:integer, indent_cache:table<integer, integer>):FoldInfo
 ---@field find_window_by_handle fun(winid:integer):any
 
@@ -41,24 +41,14 @@ local empty_fold_info = {
 ---@field current_fold_only boolean
 ---@field disable_cursor_highlight boolean
 ---@field max_level? integer
----@field use_level_spaced boolean
 ---@field foldinfos FoldInfo[]
----@field fold_end_infos table<integer, table<integer, integer>>
+---@field cursor_enclosing_starts table<integer, integer>
 ---@field flevel_indents table<integer, integer>
 ---@field profile FoldLineProfile
 
 ---@class FoldLineCursor
 ---@field level integer
 ---@field start integer
----@field closed boolean
----@field top? integer
-
-local function resolve_strategy(strategy)
-	if strategy ~= "indent" and strategy ~= "level" and strategy ~= "hybrid" then
-		return "hybrid"
-	end
-	return strategy
-end
 
 local function should_render_window(winid, bufnr, toprow, botrow)
 	return vim.wo[winid].foldenable
@@ -69,7 +59,7 @@ local function should_render_window(winid, bufnr, toprow, botrow)
 		and toprow - botrow ~= 0
 end
 
-local function new_fold_info_cache(get_fold_info, wp, last_line, profile)
+local function new_fold_info_cache(get_fold_info, wp, last_line, empty_fold_info, profile)
 	local indent_cache = {} ---@type table<integer, integer>
 	local foldinfos = {} ---@type FoldInfo[]
 	return setmetatable(foldinfos, {
@@ -89,16 +79,16 @@ local function new_fold_info_cache(get_fold_info, wp, last_line, profile)
 end
 
 local function new_frame(renderer, winid, bufnr, toprow, botrow)
-	local strategy = resolve_strategy(vim.b[bufnr].fold_line_bar_pos_strategy
-		or vim.w[winid].fold_line_bar_pos_strategy or vim.g.fold_line_bar_pos_strategy)
-	local foldmethod = vim.wo[winid].foldmethod
+	local wp = renderer.find_window_by_handle(winid)
+	if wp == nil then
+		return nil
+	end
 	local max_level = tonumber(vim.g.fold_line_max_level)
 	if max_level ~= nil and max_level < 1 then
 		max_level = nil
 	end
 	local leftcol = vim.fn.winsaveview().leftcol
 	local last_line = api.nvim_buf_line_count(bufnr)
-	local wp = renderer.find_window_by_handle(winid)
 	---@type FoldLineProfile
 	local profile = {
 		enabled = vim.g.fold_line_profile == true,
@@ -106,7 +96,6 @@ local function new_frame(renderer, winid, bufnr, toprow, botrow)
 		extmark_calls = 0,
 		ancestor_hops = 0,
 		out_of_bounds_foldinfo_requests = 0,
-		indent_clamp_count = 0,
 		indent_bad_growth_count = 0,
 		indent_sample_count = 0,
 	}
@@ -127,17 +116,39 @@ local function new_frame(renderer, winid, bufnr, toprow, botrow)
 		max_level = max_level,
 		profile = profile,
 		flevel_indents = {},
-		use_level_spaced = strategy == "level"
-			or (strategy == "hybrid" and (foldmethod == "expr" or foldmethod == "syntax")),
-		fold_end_infos = setmetatable({}, {
-			__index = function(t, k)
-				rawset(t, k, {})
-				return t[k]
-			end,
-		}),
+		cursor_enclosing_starts = {},
 	}
-	frame.foldinfos = new_fold_info_cache(renderer.get_fold_info, wp, last_line, profile)
+	frame.foldinfos = new_fold_info_cache(renderer.get_fold_info, wp, last_line, renderer.empty_fold_info, profile)
 	return frame
+end
+
+local function find_enclosing_fold(frame, info, target_level)
+	if info.level <= 0 then
+		return info
+	end
+	info = frame.foldinfos[info.start]
+	local seen = { [info.start] = true }
+	while target_level < info.llevel and info.start > 1 do
+		local previous = frame.foldinfos[info.start - 1]
+		if previous.level <= 0 or seen[previous.start] then
+			break
+		end
+		seen[previous.start] = true
+		info = frame.foldinfos[previous.start]
+	end
+	return info
+end
+
+local function enclosing_fold_start(frame, info, target_level)
+	local cache = frame.cursor_enclosing_starts
+	local cached = cache[info.start]
+	if cached ~= nil then
+		return cached
+	end
+	local ancestor = find_enclosing_fold(frame, info, target_level)
+	local start_line = (ancestor.llevel <= target_level and target_level <= ancestor.level) and ancestor.start or 0
+	cache[info.start] = start_line
+	return start_line
 end
 
 local function save_fold_indent(frame, info)
@@ -148,9 +159,9 @@ local function save_fold_indent(frame, info)
 	if llevel < level then
 		local parent_level = llevel - 1
 		local parent_indent = frame.flevel_indents[parent_level]
-		if parent_indent == nil and info.start > 1 then
-			local parent = frame.foldinfos[info.start - 1]
-			if parent and parent.level > 0 then
+		if parent_level >= 1 and parent_indent == nil and info.start > 1 then
+			local parent = find_enclosing_fold(frame, frame.foldinfos[info.start - 1], parent_level)
+			if parent.level > 0 and parent.llevel <= parent_level then
 				parent_indent = parent.start_indent
 			end
 		end
@@ -172,16 +183,27 @@ end
 
 local function warm_fold_indents(frame)
 	local info = frame.foldinfos[frame.toprow + 1]
-	local ancestry = {}
-	local seen = {}
-	while info.level > 0 and not seen[info.start] do
-		ancestry[#ancestry + 1] = info
-		seen[info.start] = true
-		if info.start <= 1 then
+	if info.level <= 0 then
+		return
+	end
+	-- foldinfo.llevel is only meaningful on the fold's start line (0 on interior lines).
+	info = frame.foldinfos[info.start]
+	local ancestry = { info }
+	local seen = { [info.start] = true }
+	local needed_level = info.llevel - 1
+	local cur = info
+	while needed_level >= 1 and cur.start > 1 do
+		frame.profile.ancestor_hops = frame.profile.ancestor_hops + 1
+		cur = frame.foldinfos[cur.start - 1]
+		if cur.level <= 0 or seen[cur.start] then
 			break
 		end
-		frame.profile.ancestor_hops = frame.profile.ancestor_hops + 1
-		info = frame.foldinfos[info.start - 1]
+		cur = frame.foldinfos[cur.start]
+		seen[cur.start] = true
+		if cur.llevel <= needed_level then
+			ancestry[#ancestry + 1] = cur
+			needed_level = cur.llevel - 1
+		end
 	end
 	for i = #ancestry, 1, -1 do
 		save_fold_indent(frame, ancestry[i])
@@ -199,7 +221,7 @@ end
 
 local function open_start_sign(signs, i_level, line, info)
 	if line == 1 then
-		return signs.f_open
+		return info.lines > 0 and "" or signs.f_open
 	end
 	local sign
 	if line == info.start then
@@ -211,65 +233,40 @@ local function open_start_sign(signs, i_level, line, info)
 	return sign
 end
 
-local function save_fold_end_line(frame, line, i_level, info)
-	info = frame.foldinfos[info.start]
-	while i_level < info.llevel and info.start > 1 do
-		local previous = frame.foldinfos[info.start - 1]
-		if previous.level <= 0 then
-			break
-		end
-		info = frame.foldinfos[previous.start]
-	end
-	if frame.fold_end_infos[info.start][i_level] then
-		return
-	end
-	if info.llevel <= i_level and i_level <= info.level then
-		frame.fold_end_infos[info.start][i_level] = line
-	end
-end
-
 local function open_end_sign(frame, i_level, line, info, next_info)
 	local signs = frame.renderer.fold_signs
 	if info.lines > 0 and i_level < info.level - 1 then
 		line = info.start + info.lines - 1
 		info = frame.foldinfos[line]
-		next_info = line < frame.last_line and frame.foldinfos[line + 1] or empty_fold_info
+		next_info = line < frame.last_line and frame.foldinfos[line + 1] or frame.renderer.empty_fold_info
 	end
 	if line == frame.last_line then
-		save_fold_end_line(frame, line, i_level, info)
 		return signs.f_end
 	end
-	local sign
 	if next_info.level < info.level then
 		local start = next_info.level + 1
 		if next_info.start == line + 1 then
 			start = next_info.llevel
 		end
 		if start <= i_level and i_level <= info.level then
-			sign = signs.f_end
+			return signs.f_end
 		end
-	end
-	if next_info.level == info.level and info.start < next_info.start then
+	elseif next_info.level == info.level and info.start < next_info.start then
 		if next_info.llevel <= i_level and i_level <= next_info.level then
-			sign = signs.f_end
+			return signs.f_end
 		end
-	end
-	if next_info.level > info.level then
+	elseif next_info.level > info.level then
 		if next_info.llevel <= i_level and i_level <= info.level then
-			sign = signs.f_end
+			return signs.f_end
 		end
 	end
-	if sign then
-		save_fold_end_line(frame, line, i_level, info)
-	end
-	return sign
+	return nil
 end
 
 local function fold_sign(frame, i_level, line, info, next_info)
 	local start_sign = open_start_sign(frame.renderer.fold_signs, i_level, line, info)
 	local end_sign = open_end_sign(frame, i_level, line, info, next_info)
 	if start_sign and end_sign then
-		save_fold_end_line(frame, line, i_level, info)
 		return ""
 	end
 	return start_sign or end_sign
@@ -281,59 +278,48 @@ local function capture_cursor_fold(frame)
 	end
 	local line = vim.fn.line(".")
 	local info = frame.foldinfos[line]
-	---@type FoldLineCursor
-	local cursor = {
-		level = info.level,
-		start = info.start,
-		closed = info.lines > 0,
-	}
-	if cursor.closed then
-		local fold_info = frame.foldinfos[cursor.start]
-		if cursor.level > 1 and not (fold_info.llevel <= cursor.level - 1) then
-			local previous = frame.foldinfos[fold_info.start - 1]
-			if previous.level > 0 then
-				fold_info = frame.foldinfos[previous.start]
-			end
-			while fold_info.llevel >= cursor.level and fold_info.start > 1 do
-				previous = frame.foldinfos[fold_info.start - 1]
-				if previous.level <= 0 then
-					break
-				end
-				fold_info = frame.foldinfos[previous.start]
-			end
-		end
-		cursor.top = fold_info.start
-	end
-	return cursor
-end
-
-local function is_cursor_fold(frame, cursor, i_level, info, line)
-	if cursor.closed then
-		if i_level == cursor.level - 1 and cursor.top <= info.start then
-			local finish = frame.fold_end_infos[cursor.top][i_level]
-			if not finish then
-				return info.start <= cursor.start or info.level >= cursor.level
-			end
-			return finish >= line
-		end
+	if info.level <= 0 then
 		return nil
 	end
-	if i_level == info.level and info.level == cursor.level and info.start == cursor.start then
-		return true
+	if info.lines > 0 then
+		if info.level <= 1 then
+			return nil
+		end
+		local parent = find_enclosing_fold(frame, info, info.level - 1)
+		return {
+			level = info.level - 1,
+			start = parent.start,
+		}
 	end
-	if i_level == cursor.level then
-		local finish = frame.fold_end_infos[cursor.start][i_level]
-		if not finish then
-			return cursor.level < info.level and cursor.start <= info.start
-		end
-		if finish == line then
-			return true
-		end
-		if info.lines > 0 and finish == info.lines + info.start - 1 then
-			return true
-		end
+	return {
+		level = info.level,
+		start = info.start,
+	}
+end
+
+local function is_cursor_fold(frame, cursor, i_level, info)
+	if not cursor or i_level ~= cursor.level or info.start < cursor.start then
+		return false
 	end
-	return false
+	if info.level == cursor.level then
+		return info.start == cursor.start
+	end
+	return enclosing_fold_start(frame, info, cursor.level) == cursor.start
+end
+
+local function get_line_indent_limit(bufnr, row, line)
+	local text = api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+	if not text then
+		return math.huge
+	end
+	local first_non_blank = text:find("%S")
+	if not first_non_blank then
+		return math.huge
+	end
+	if not text:sub(1, first_non_blank - 1):find("\t", 1, true) then
+		return first_non_blank - 1
+	end
+	return vim.fn.indent(line)
 end
 
 local function render_rows(frame, cursor)
@@ -343,16 +329,23 @@ local function render_rows(frame, cursor)
 	local virt_text = extmark_config.virt_text[1]
 	local row = frame.toprow
 	while row <= frame.botrow do
-		local skip_rows
+		local skip_rows = 1
 		local line = row + 1
 		if line > frame.last_line then
 			break
 		end
 		local info = frame.foldinfos[line]
 		if info and info.level > 0 then
-			local next_line = line + 1 <= frame.last_line and line + 1 or frame.last_line
-			local next_info = frame.foldinfos[next_line]
+			local next_info = line < frame.last_line and frame.foldinfos[line + 1] or renderer.empty_fold_info
 			local is_closed = info.lines > 0
+			local closed_end_line
+			local indent_limit
+			if is_closed then
+				skip_rows = info.lines
+				closed_end_line = line + info.lines - 1
+			else
+				indent_limit = get_line_indent_limit(frame.bufnr, row, line)
+			end
 			local to_level = info.level
 			if frame.max_level ~= nil and frame.max_level < to_level then
 				to_level = frame.max_level
@@ -360,41 +353,28 @@ local function render_rows(frame, cursor)
 			if line == info.start then
 				save_fold_indent(frame, info)
 			end
-			local base_indent = frame.flevel_indents[1] or 0
 			for i_level = 1, to_level do
-				local raw_col
-				if frame.use_level_spaced then
-					raw_col = base_indent + (i_level - 1) * renderer.sign_width
-				else
-					raw_col = frame.flevel_indents[i_level] or 0
-				end
-				raw_col = raw_col - frame.leftcol
+				local target_indent = frame.flevel_indents[i_level] or 0
+				local raw_col = target_indent - frame.leftcol
 				local col = raw_col + renderer.border_shift
-				if raw_col >= 0 then
+				local can_draw = is_closed and raw_col >= 0 or (col >= 0 and target_indent <= indent_limit)
+				if can_draw then
 					local sign = is_closed and close_sign(signs, i_level, info)
-					if sign then
-						local end_line = line + info.lines - 1
-						frame.fold_end_infos[info.start][i_level + 1] = end_line
-						skip_rows = info.lines
-						if sign == signs.f_close then
-							if open_start_sign(signs, i_level, line, info) then
-								sign = signs.f_open_start_close
-							else
-								local after = end_line + 1
-								local after_info = after <= frame.last_line and frame.foldinfos[after] or empty_fold_info
-								if open_end_sign(frame, i_level, end_line, frame.foldinfos[end_line], after_info) then
-									sign = signs.f_open_end_close
-								end
+					if sign and sign == signs.f_close then
+						if open_start_sign(signs, i_level, line, info) then
+							sign = signs.f_open_start_close
+						else
+							local after = closed_end_line + 1
+							local after_info = after <= frame.last_line and frame.foldinfos[after] or renderer.empty_fold_info
+							if open_end_sign(frame, i_level, closed_end_line, frame.foldinfos[closed_end_line], after_info) then
+								sign = signs.f_open_end_close
 							end
 						end
 					end
 					sign = sign or fold_sign(frame, i_level, line, info, next_info) or signs.f_sep
 					if sign ~= "" then
 						local current = false
-						if frame.disable_cursor_highlight then
-							virt_text[2] = "FoldLine"
-							extmark_config.priority = renderer.priority
-						elseif is_cursor_fold(frame, cursor, i_level, info, line) then
+						if cursor and is_cursor_fold(frame, cursor, i_level, info) then
 							virt_text[2] = "FoldLineCurrent"
 							extmark_config.priority = renderer.priority + 1
 							current = true
@@ -414,7 +394,7 @@ local function render_rows(frame, cursor)
 				end
 			end
 		end
-		row = row + (skip_rows or 1)
+		row = row + skip_rows
 	end
 end
 
@@ -438,8 +418,6 @@ local function publish_profile(frame)
 		current_fold_only = frame.current_fold_only,
 		indent_sample_count = p.indent_sample_count,
 		indent_bad_growth_count = p.indent_bad_growth_count,
-		indent_clamp_count = p.indent_clamp_count,
-		use_level_spaced = frame.use_level_spaced,
 		ancestor_hops = p.ancestor_hops,
 		out_of_bounds_foldinfo_requests = p.out_of_bounds_foldinfo_requests,
 	}
@@ -457,6 +435,7 @@ function M.create_on_win(opts)
 		border_shift = config.border_shift,
 		sign_width = config.sign_width or 1,
 		extmark_config = config.extmark_config,
+		empty_fold_info = opts.empty_fold_info or default_empty_fold_info,
 		get_fold_info = opts.get_fold_info,
 		find_window_by_handle = opts.find_window_by_handle,
 	}
@@ -465,8 +444,10 @@ function M.create_on_win(opts)
 			return
 		end
 		api.nvim_win_call(winid, function()
-			api.nvim_win_set_hl_ns(winid, renderer.ns)
 			local frame = new_frame(renderer, winid, bufnr, toprow, botrow)
+			if not frame then
+				return
+			end
 			warm_fold_indents(frame)
 			local cursor = capture_cursor_fold(frame)
 			render_rows(frame, cursor)

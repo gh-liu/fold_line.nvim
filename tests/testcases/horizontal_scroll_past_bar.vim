@@ -1,4 +1,3 @@
-let g:fold_line_bar_pos_strategy = 'indent'
 setlocal fdm=manual
 setlocal fdl=99
 setlocal fen
