@@ -1157,4 +1157,67 @@ T["__zero_indent_open_folds_render_only_when_gutter_fits"] = function()
 	})
 end
 
+T["__cursor_move_preserves_gutter_lines_and_updates_current_highlight"] = function()
+	child.lua([[
+		vim.o.termguicolors = true
+		vim.api.nvim_set_hl(0, "FoldLine", { fg = "#444444" })
+		vim.api.nvim_set_hl(0, "FoldLineCurrent", { fg = "#ffff00" })
+		vim.wo.number = true
+		vim.wo.relativenumber = true
+		vim.wo.cursorline = true
+		vim.wo.foldcolumn = "1"
+		vim.wo.foldtext = ""
+		vim.wo.foldmethod = "manual"
+		vim.api.nvim_buf_set_lines(0, 0, -1, false, {
+			"local x = 1",
+			"function foo()",
+			"    if true then",
+			"        return 1",
+			"    end",
+			"    bar({",
+			"        a = 1",
+			"    })",
+			"end",
+		})
+		vim.cmd("3,5fold")
+		vim.cmd("6,8fold")
+		vim.cmd("2,9fold")
+		vim.cmd("normal! zR")
+		vim.api.nvim_win_set_cursor(0, { 6, 0 })
+		vim.cmd("normal! zc")
+		vim.api.nvim_win_set_cursor(0, { 4, 0 })
+		vim.cmd("redraw!")
+	]])
+
+	local before = child.lua_get([[{
+		l2_attr = vim.fn.screenattr(2, 5),
+		l3_attr = vim.fn.screenattr(3, 9),
+	}]])
+
+	child.type_keys("2j")
+
+	local after = child.lua_get([[{
+		l2_ch = vim.fn.screenstring(2, 5),
+		l3_ch = vim.fn.screenstring(3, 5),
+		l4_ch = vim.fn.screenstring(4, 5),
+		l5_ch = vim.fn.screenstring(5, 5),
+		l6_ch = vim.fn.screenstring(6, 5),
+		l7_ch = vim.fn.screenstring(7, 5),
+		l2_attr = vim.fn.screenattr(2, 5),
+		l3_attr = vim.fn.screenattr(3, 9),
+	}]])
+
+	eq({
+		after.l2_ch,
+		after.l3_ch,
+		after.l4_ch,
+		after.l5_ch,
+		after.l6_ch,
+		after.l7_ch,
+	}, { "┌", "│", "│", "│", "├", "└" })
+	eq(before.l2_attr ~= before.l3_attr, true)
+	eq(after.l2_attr, before.l3_attr)
+	eq(after.l3_attr, before.l2_attr)
+end
+
 return T

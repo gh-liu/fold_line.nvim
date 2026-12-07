@@ -25,3 +25,45 @@ local on_win = render.create_on_win({
 })
 
 api.nvim_set_decoration_provider(ns, { on_win = on_win })
+
+local last_cursor_line = {}
+local redraw_group = api.nvim_create_augroup("FoldLineRedraw", { clear = true })
+
+api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+	group = redraw_group,
+	callback = function()
+		local winid = api.nvim_get_current_win()
+		local bufnr = api.nvim_get_current_buf()
+		if
+			not vim.wo[winid].foldenable
+			or vim.g.fold_line_disable
+			or vim.w[winid].fold_line_disable
+			or vim.b[bufnr].fold_line_disable
+		then
+			return
+		end
+		local line = api.nvim_win_get_cursor(winid)[1]
+		if last_cursor_line[winid] == line then
+			return
+		end
+		last_cursor_line[winid] = line
+		if not vim.wo[winid].relativenumber and vim.g.fold_line_disable_cursor_highlight == true then
+			return
+		end
+		if api.nvim__redraw then
+			api.nvim__redraw({ win = winid, valid = false })
+		else
+			vim.cmd("redraw")
+		end
+	end,
+})
+
+api.nvim_create_autocmd("WinClosed", {
+	group = redraw_group,
+	callback = function(ev)
+		local winid = tonumber(ev.match)
+		if winid then
+			last_cursor_line[winid] = nil
+		end
+	end,
+})
