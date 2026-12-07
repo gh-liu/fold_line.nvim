@@ -60,3 +60,11 @@ To show lines for the current fold only, set `vim.g.fold_line_current_fold_only`
 ## Disabling
 
 Set `vim.g.fold_line_disable` (globally) or `vim.w.fold_line_disable` (for a window) or `vim.b.fold_line_disable` (for a buffer) to `true`.
+
+## How It Works
+
+`fold_line.nvim` renders fold guides on demand during each window redraw rather than maintaining a full-buffer fold tree:
+
+- **Viewport-driven rendering**: Registers an `on_win` callback via `nvim_set_decoration_provider` and places `ephemeral` overlay virtual-text extmarks only for visible rows (`toprow..botrow`), jumping past hidden lines inside closed folds in O(1). On open lines, bars are drawn only in leading whitespace (or blank lines) so they never cover non-blank source text.
+- **Safe FFI boundary**: Uses LuaJIT FFI to call Neovim's exported `fold_info(win_T *, lnum)` with an opaque `win_T *` handle (avoiding internal `win_T` struct layout dependencies) and lazily caches queries within each redraw frame.
+- **Deterministic ancestry & current-fold highlighting**: Before scanning visible rows, walks strictly enclosing ancestor start lines above `toprow` to warm indentation columns without interference from preceding sibling folds. `FoldLineCurrent` is resolved by matching each fold's enclosing ancestor at the cursor's target level (cached per fold start within the frame), keeping column placement and highlighting consistent across viewport scrolls.
