@@ -863,13 +863,13 @@ end
 
 T["__config_falls_back_to_fillchars"] = function()
 	child.lua([[
-		vim.opt.fillchars = { foldclose = ">", vertright = "T", foldsep = ":" }
+		vim.opt.fillchars = { foldclose = ">", vertright = "T", foldsep = "!" }
 	]])
 
 	local built = child.lua_get([[require("fold_line.config").build()]])
 	eq(built.fold_signs.f_top_close, ">")
 	eq(built.fold_signs.f_close, "T")
-	eq(built.fold_signs.f_sep, ":")
+	eq(built.fold_signs.f_sep, "!")
 end
 
 T["__config_rejects_empty_signs_and_non_finite_priorities"] = function()
@@ -1218,6 +1218,268 @@ T["__cursor_move_preserves_gutter_lines_and_updates_current_highlight"] = functi
 	eq(before.l2_attr ~= before.l3_attr, true)
 	eq(after.l2_attr, before.l3_attr)
 	eq(after.l3_attr, before.l2_attr)
+end
+
+T["__fuzz_foldexpr_cursor_moves_and_viewport_invariants"] = function()
+	child.lua([[
+		vim.o.termguicolors = true
+		vim.o.lines = 24
+		vim.o.columns = 80
+		vim.o.foldtext = ""
+		vim.o.cursorline = true
+		vim.o.wrap = false
+		vim.g.fold_line_profile = true
+		vim.api.nvim_set_hl(0, "FoldLine", { fg = "#444444" })
+		vim.api.nvim_set_hl(0, "FoldLineCurrent", { fg = "#ffff00", bold = true })
+
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local orig_set = api.nvim_buf_set_extmark
+
+		_G._fuzz_overlaps = {}
+		_G._fuzz_marks = {}
+		_G._fuzz_record = false
+
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				local lnum = row + 1
+				local winid = api.nvim_get_current_win()
+				if _G._fuzz_record and api.nvim_win_get_buf(winid) == bufnr then
+					_G._fuzz_marks[lnum] = _G._fuzz_marks[lnum] or {}
+					_G._fuzz_marks[lnum][#_G._fuzz_marks[lnum] + 1] = {
+						col = opts.virt_text_win_col,
+						text = opts.virt_text[1][1],
+						hl = opts.virt_text[1][2],
+					}
+				end
+				if api.nvim_win_get_buf(winid) == bufnr and vim.fn.foldclosed(lnum) == -1 then
+					local wininfo = vim.fn.getwininfo(winid)[1]
+					local textoff = wininfo and wininfo.textoff or 0
+					local leftcol = vim.fn.winsaveview().leftcol
+					local vcol = opts.virt_text_win_col
+					local sw = vim.fn.strdisplaywidth(opts.virt_text[1][1])
+					if vcol < -textoff then
+						_G._fuzz_overlaps[#_G._fuzz_overlaps + 1] = {
+							lnum = lnum,
+							reason = "clamped_gutter",
+							vcol = vcol,
+							textoff = textoff,
+						}
+					elseif vcol + sw > 0 then
+						local line = api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
+						local first_nb = line:find("%S")
+						if first_nb then
+							local indent = line:sub(1, first_nb - 1):find("\t", 1, true) and vim.fn.indent(lnum)
+								or (first_nb - 1)
+							if vcol + sw - 1 + leftcol >= indent then
+								_G._fuzz_overlaps[#_G._fuzz_overlaps + 1] = {
+									lnum = lnum,
+									reason = "covers_text",
+									vcol = vcol,
+									sw = sw,
+									leftcol = leftcol,
+									indent = indent,
+								}
+							end
+						end
+					end
+				end
+			end
+			return orig_set(bufnr, mark_ns, row, col, opts)
+		end
+
+		_G._fuzz_capture_screen = function()
+			local rows = {}
+			local h = vim.o.lines - 2
+			local w = vim.o.columns
+			for r = 1, h do
+				local chs, attrs = {}, {}
+				for c = 1, w do
+					chs[c] = vim.fn.screenstring(r, c)
+					attrs[c] = vim.fn.screenattr(r, c)
+				end
+				rows[r] = table.concat(chs) .. "\0" .. table.concat(attrs, ",")
+			end
+			return rows
+		end
+
+		_G._fuzz_diff_screens = function(a, b)
+			for r = 1, math.max(#a, #b) do
+				if a[r] ~= b[r] then
+					return {
+						row = r,
+						before = ((a[r] or ""):match("^(.-)%z") or ""):sub(1, 40),
+						after = ((b[r] or ""):match("^(.-)%z") or ""):sub(1, 40),
+					}
+				end
+			end
+			return nil
+		end
+
+		_G._fuzz_capture_marks = function()
+			_G._fuzz_marks = {}
+			_G._fuzz_record = true
+			vim.cmd("redraw!")
+			_G._fuzz_record = false
+			for _, list in pairs(_G._fuzz_marks) do
+				table.sort(list, function(a, b)
+					if a.col ~= b.col then
+						return a.col < b.col
+					end
+					return a.text < b.text
+				end)
+			end
+			return _G._fuzz_marks
+		end
+
+		_G._get_fuzz_expr = function()
+			return _G._fuzz_expr[vim.v.lnum] or "0"
+		end
+	]])
+
+	local function new_random(seed)
+		local state = seed
+		return function(limit)
+			state = (state * 48271) % 2147483647
+			return state % limit
+		end
+	end
+
+	local failures = {}
+
+	for seed = 1, 15 do
+		local rand = new_random(seed * 9973)
+		local nlines = 30 + rand(41)
+		local exprs = {}
+		local lines = {}
+		local cur_lvl = 0
+		for i = 1, nlines do
+			local r = rand(100) + 1
+			local e
+			if r <= 18 then
+				local target = math.min(6, cur_lvl + 1 + rand(3))
+				e = ">" .. target
+				cur_lvl = target
+			elseif r <= 32 and cur_lvl > 0 then
+				local target = math.max(1, cur_lvl - rand(3))
+				e = "<" .. target
+				cur_lvl = target - 1
+			elseif r <= 42 then
+				local delta = 1 + rand(2)
+				e = "a" .. delta
+				cur_lvl = math.min(6, cur_lvl + delta)
+			elseif r <= 52 and cur_lvl > 0 then
+				local delta = 1 + rand(math.min(2, cur_lvl))
+				e = "s" .. delta
+				cur_lvl = math.max(0, cur_lvl - delta)
+			elseif r <= 60 then
+				e = "="
+			else
+				e = tostring(cur_lvl)
+			end
+			exprs[i] = e
+
+			local ir = rand(100) + 1
+			if ir <= 10 then
+				lines[i] = ""
+			elseif ir <= 20 then
+				lines[i] = "col0_" .. i
+			elseif ir <= 35 then
+				lines[i] = string.rep("\t", math.max(0, cur_lvl - 1)) .. "tab_" .. i
+			else
+				local sp = math.max(0, (cur_lvl - 1) * 2 + rand(5) - 2)
+				lines[i] = string.rep(" ", sp) .. "line_" .. i
+			end
+		end
+
+		local rnu = (seed % 3 ~= 0)
+		local num = (seed % 5 ~= 0)
+		local fcol = (seed % 4 == 0) and "0" or "1"
+		local max_lvl = (seed % 7 == 0) and (1 + rand(3)) or nil
+		local cur_only = (seed % 6 == 0)
+		local dis_hl = (seed % 8 == 0) and not cur_only
+		local close_lines = { 1 + rand(nlines), 1 + rand(nlines), 1 + rand(nlines) }
+
+		child.lua(string.format([[
+			vim.cmd("enew!")
+			vim.v.errmsg = ""
+			_G._fuzz_overlaps = {}
+			_G._fuzz_expr = %s
+			vim.api.nvim_buf_set_lines(0, 0, -1, false, %s)
+			vim.wo.number = %s
+			vim.wo.relativenumber = %s
+			vim.wo.foldcolumn = %q
+			vim.wo.signcolumn = %q
+			vim.wo.foldminlines = %d
+			vim.wo.foldmethod = "expr"
+			vim.wo.foldexpr = "v:lua._get_fuzz_expr()"
+			vim.g.fold_line_max_level = %s
+			vim.g.fold_line_current_fold_only = %s
+			vim.g.fold_line_disable_cursor_highlight = %s
+			vim.cmd("normal! zR")
+			for _, l in ipairs(%s) do
+				vim.api.nvim_win_set_cursor(0, { l, 0 })
+				if vim.fn.foldlevel(".") > 0 and vim.fn.foldclosed(".") == -1 then
+					pcall(vim.cmd, "normal! zc")
+				end
+			end
+			vim.api.nvim_win_set_cursor(0, { 1, 0 })
+			vim.cmd("redraw!")
+		]], vim.inspect(exprs), vim.inspect(lines), tostring(num), tostring(rnu), fcol,
+			fcol == "0" and "no" or "auto", seed % 2,
+			max_lvl and tostring(max_lvl) or "nil", tostring(cur_only), tostring(dis_hl),
+			vim.inspect(close_lines)))
+
+		for _, key in ipairs({ "3j", "j", "50%", "j", "k", "G", "3k", "gg" }) do
+			child.type_keys(key)
+			local res = child.lua_get([[(function()
+				local s1 = _G._fuzz_capture_screen()
+				local p1 = vim.g.fold_line_profile_last
+				vim.cmd("redraw!")
+				local s2 = _G._fuzz_capture_screen()
+				return {
+					errmsg = vim.v.errmsg,
+					diff = _G._fuzz_diff_screens(s1, s2),
+					overlap = _G._fuzz_overlaps[1],
+					oob = p1 and p1.out_of_bounds_foldinfo_requests or 0,
+				}
+			end)()]])
+			if res.errmsg ~= "" then
+				failures[#failures + 1] = ("seed %d (%s): errmsg=%s"):format(seed, key, res.errmsg)
+			end
+			if res.overlap then
+				failures[#failures + 1] = ("seed %d (%s): overlap=%s"):format(seed, key, vim.inspect(res.overlap))
+			end
+			if res.oob > 0 then
+				failures[#failures + 1] = ("seed %d (%s): oob=%d"):format(seed, key, res.oob)
+			end
+			if res.diff then
+				failures[#failures + 1] = ("seed %d (%s): screen_diff=%s"):format(seed, key, vim.inspect(res.diff))
+			end
+		end
+
+		local mismatch = child.lua_get([[(function()
+			local total = vim.api.nvim_buf_line_count(0)
+			local target = math.max(1, math.floor(total / 2))
+			vim.api.nvim_win_set_cursor(0, { target, 0 })
+			vim.cmd("normal! zb")
+			local m1 = _G._fuzz_capture_marks()
+			vim.cmd("normal! zt")
+			local m2 = _G._fuzz_capture_marks()
+			for lnum, list1 in pairs(m1) do
+				local list2 = m2[lnum]
+				if list2 and not vim.deep_equal(list1, list2) then
+					return { lnum = lnum, zb = list1, zt = list2 }
+				end
+			end
+			return false
+		end)()]])
+		if mismatch then
+			failures[#failures + 1] = ("seed %d: viewport_mismatch=%s"):format(seed, vim.inspect(mismatch))
+		end
+	end
+
+	eq(failures, {})
 end
 
 return T
