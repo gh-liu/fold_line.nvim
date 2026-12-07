@@ -1103,4 +1103,58 @@ T["__open_lines_never_cover_non_blank_text"] = function()
 	})
 end
 
+T["__zero_indent_open_folds_render_only_when_gutter_fits"] = function()
+	local result = child.lua_get([[(function()
+		local api = vim.api
+		local ns = api.nvim_get_namespaces().FoldLine
+		local original_set_extmark = api.nvim_buf_set_extmark
+		local rendered = {}
+		api.nvim_buf_set_extmark = function(bufnr, mark_ns, row, col, opts)
+			if mark_ns == ns then
+				rendered[row + 1] = { col = opts.virt_text_win_col, text = opts.virt_text[1][1] }
+			end
+			return original_set_extmark(bufnr, mark_ns, row, col, opts)
+		end
+
+		local function capture(number_on)
+			vim.wo.number = number_on
+			vim.wo.relativenumber = false
+			vim.wo.foldcolumn = "0"
+			vim.wo.signcolumn = "no"
+			rendered = {}
+			vim.cmd("redraw!")
+			return rendered
+		end
+
+		local ok, res = xpcall(function()
+			api.nvim_buf_set_lines(0, 0, -1, false, {
+				"function foo()",
+				"    return 1",
+				"end",
+			})
+			vim.wo.foldmethod = "manual"
+			vim.cmd("1,3fold")
+			vim.cmd("normal! zR")
+			return {
+				with_gutter = capture(true),
+				without_gutter = capture(false),
+			}
+		end, debug.traceback)
+		api.nvim_buf_set_extmark = original_set_extmark
+		if not ok then
+			error(res)
+		end
+		return res
+	end)()]])
+
+	eq(result, {
+		with_gutter = {
+			{ col = -1, text = "┌" },
+			{ col = -1, text = "│" },
+			{ col = -1, text = "└" },
+		},
+		without_gutter = {},
+	})
+end
+
 return T

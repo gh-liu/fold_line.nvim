@@ -37,6 +37,7 @@ local default_empty_fold_info = {
 ---@field toprow integer
 ---@field botrow integer
 ---@field leftcol integer
+---@field textoff integer
 ---@field last_line integer
 ---@field current_fold_only boolean
 ---@field disable_cursor_highlight boolean
@@ -88,6 +89,8 @@ local function new_frame(renderer, winid, bufnr, toprow, botrow)
 		max_level = nil
 	end
 	local leftcol = vim.fn.winsaveview().leftcol
+	local wininfo = vim.fn.getwininfo(winid)[1]
+	local textoff = wininfo and wininfo.textoff or 0
 	local last_line = api.nvim_buf_line_count(bufnr)
 	---@type FoldLineProfile
 	local profile = {
@@ -110,6 +113,7 @@ local function new_frame(renderer, winid, bufnr, toprow, botrow)
 		toprow = toprow,
 		botrow = botrow,
 		leftcol = leftcol,
+		textoff = textoff,
 		last_line = last_line,
 		current_fold_only = vim.g.fold_line_current_fold_only == true,
 		disable_cursor_highlight = vim.g.fold_line_disable_cursor_highlight == true,
@@ -357,7 +361,8 @@ local function render_rows(frame, cursor)
 				local target_indent = frame.flevel_indents[i_level] or 0
 				local raw_col = target_indent - frame.leftcol
 				local col = raw_col + renderer.border_shift
-				local can_draw = is_closed and raw_col >= 0 or (col >= 0 and target_indent <= indent_limit)
+				local can_draw = raw_col >= 0
+					and (is_closed or (col >= -frame.textoff and target_indent <= indent_limit))
 				if can_draw then
 					local sign = is_closed and close_sign(signs, i_level, info)
 					if sign and sign == signs.f_close then
