@@ -1482,4 +1482,105 @@ T["__fuzz_foldexpr_cursor_moves_and_viewport_invariants"] = function()
 	eq(failures, {})
 end
 
+T["__same_line_buffer_edits_preserve_gutter_lines_and_update_signs"] = function()
+	child.lua([[
+		vim.o.termguicolors = true
+		vim.wo.number = true
+		vim.wo.relativenumber = true
+		vim.wo.foldcolumn = "1"
+		vim.wo.foldenable = true
+		vim.wo.foldmethod = "expr"
+		_G._toggle_expanded = false
+		_G._toggle_foldexpr = function()
+			local l = vim.v.lnum
+			if l < 3 then
+				return "0"
+			end
+			if l == 3 then
+				return ">1"
+			end
+			if _G._toggle_expanded and l >= 7 then
+				return l == 7 and ">2" or "2"
+			end
+			return "1"
+		end
+		vim.wo.foldexpr = "v:lua._toggle_foldexpr()"
+		vim.wo.foldlevel = 99
+		vim.api.nvim_buf_set_lines(0, 0, -1, false, {
+			"Head: main",
+			"",
+			"Staged (3)",
+			"M file_1.go",
+			"M file_2.go",
+			"A file_3.go",
+		})
+		vim.bo.modifiable = false
+		vim.bo.readonly = true
+		vim.bo.modified = false
+		vim.api.nvim_win_set_cursor(0, { 6, 0 })
+		vim.cmd("redraw!")
+
+		vim.keymap.set("n", "=", function()
+			_G._toggle_expanded = not _G._toggle_expanded
+			vim.cmd("setlocal modifiable noreadonly")
+			if _G._toggle_expanded then
+				vim.fn.append(6, { "@@ -0,0 +1,3 @@", "+line 1", "+line 2", "+line 3" })
+			else
+				vim.cmd("silent keepjumps 7,10delete _")
+			end
+			vim.cmd("setlocal nomodifiable readonly nomodified")
+			vim.cmd("6")
+		end, { buffer = 0, silent = true })
+
+		_G._read_gutter = function(winid, first_row, last_row)
+			winid = winid or vim.api.nvim_get_current_win()
+			local wi = vim.fn.getwininfo(winid)[1]
+			local col = wi.wincol + wi.textoff - 1
+			local chars = {}
+			for r = first_row, last_row do
+				chars[#chars + 1] = vim.fn.screenstring(wi.winrow + r - 1, col)
+			end
+			return chars
+		end
+	]])
+
+	-- Toggle expand then collapse with cursor staying on line 6 (like vim-fugitive `=`).
+	child.type_keys("=")
+	local expanded = child.lua_get("_G._read_gutter(nil, 3, 10)")
+	eq(expanded, { "┌", "│", "│", "│", "│", "│", "│", "└" })
+
+	child.type_keys("=")
+	local collapsed = child.lua_get("_G._read_gutter(nil, 3, 6)")
+	eq(collapsed, { "┌", "│", "│", "└" })
+
+	-- Without relativenumber, deleting trailing lines must still refresh line 6 from `│` to `└`.
+	child.lua([[
+		vim.wo.relativenumber = false
+		vim.cmd("redraw!")
+	]])
+	child.type_keys("=")
+	child.type_keys("=")
+	local collapsed_no_rnu = child.lua_get("_G._read_gutter(nil, 3, 6)")
+	eq(collapsed_no_rnu, { "┌", "│", "│", "└" })
+
+	-- Split window displaying the same buffer must also keep its gutter lines intact.
+	child.lua([[
+		vim.wo.relativenumber = true
+		_G._left_win = vim.api.nvim_get_current_win()
+		vim.cmd("vsplit")
+		_G._right_win = vim.api.nvim_get_current_win()
+		vim.cmd("redraw!")
+	]])
+	child.type_keys("=")
+	child.type_keys("=")
+	local split_result = child.lua_get([[{
+		left = _G._read_gutter(_G._left_win, 3, 6),
+		right = _G._read_gutter(_G._right_win, 3, 6),
+	}]])
+	eq(split_result, {
+		left = { "┌", "│", "│", "└" },
+		right = { "┌", "│", "│", "└" },
+	})
+end
+
 return T
